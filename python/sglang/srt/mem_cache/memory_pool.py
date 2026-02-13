@@ -1374,6 +1374,122 @@ class HybridLinearKVPool(KVCache):
             return self.full_kv_pool.get_mla_kv_buffer(layer, loc, dst_dtype)
 
 
+class OffloadingHybridLinearKVPool(HybridLinearKVPool):
+    """HybridLinearKVPool with KV cache offloading for full attention layers.
+
+    Instead of keeping all full-attention layers' KV cache on GPU, this pool
+    uses only 2 GPU buffer slots (double-buffering) and offloads the rest to
+    CPU pinned memory. The KVCacheOffloadManager handles async transfers.
+
+    Memory savings: ~83% of full-attention KV cache GPU memory
+    (2 layers on GPU instead of 12 for Qwen3-Next).
+    """
+
+    def __init__(
+        self,
+        size: int,
+        dtype: torch.dtype,
+        page_size: int,
+        head_num: int,
+        head_dim: int,
+        full_attention_layer_ids: List[int],
+        num_total_layers: int,
+        enable_kvcache_transpose: bool,
+        device: str,
+        mamba_pool: "MambaPool",
+        enable_memory_saver: bool = False,
+        use_mla: bool = False,
+        kv_lora_rank: int = None,
+        qk_rope_head_dim: int = None,
+    ):
+        self._original_full_attention_layer_ids = full_attention_layer_ids
+        self._num_total_layers = num_total_layers
+
+        # Pass [0, 1] as virtual layer IDs so the parent allocates exactly
+        # 2 GPU buffer slots. Real layer_id → slot routing is handled by
+        # overriding full_attention_layer_id_mapping below.
+        super().__init__(
+            size=size,
+            dtype=dtype,
+            page_size=page_size,
+            head_num=head_num,
+            head_dim=head_dim,
+            full_attention_layer_ids=[0, 1],
+            enable_kvcache_transpose=enable_kvcache_transpose,
+            device=device,
+            mamba_pool=mamba_pool,
+            enable_memory_saver=enable_memory_saver,
+            use_mla=use_mla,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+        )
+
+        self.full_attention_layer_id_mapping = {
+            lid: i % 2
+            for i, lid in enumerate(full_attention_layer_ids)
+        }
+
+        from sglang.srt.mem_cache.kv_cache_offload_manager import (
+            KVCacheOffloadManager,
+        )
+
+        gpu_k_buffers = self.full_kv_pool.k_buffer
+        gpu_v_buffers = self.full_kv_pool.v_buffer
+
+        self.offload_manager = KVCacheOffloadManager(
+            full_attention_layer_ids=full_attention_layer_ids,
+            num_layers=num_total_layers,
+            gpu_k_buffers=gpu_k_buffers,
+            gpu_v_buffers=gpu_v_buffers,
+            device=device,
+        )
+
+        num_gpu_layers = 2
+        num_total_full = len(full_attention_layer_ids)
+        logger.info(
+            f"OffloadingHybridLinearKVPool: {num_gpu_layers} GPU slots "
+            f"for {num_total_full} full-attn layers "
+            f"({100 * (1 - num_gpu_layers / num_total_full):.0f}% GPU KV memory saved)"
+        )
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
+    ):
+        super().set_kv_buffer(layer, loc, cache_k, cache_v, k_scale, v_scale)
+
+        global_layer_id = layer.layer_id
+        if global_layer_id in self.offload_manager.layer_id_to_pool_idx:
+            pool_idx = self.offload_manager.layer_id_to_pool_idx[
+                global_layer_id
+            ]
+            gpu_slot = self.offload_manager.get_gpu_slot(pool_idx)
+            if self.offload_manager._initialized:
+                self.offload_manager.save_to_cpu(pool_idx, gpu_slot)
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        self.offload_manager.sync_all()
+        super().move_kv_cache(tgt_loc, src_loc)
+        self.offload_manager.move_kv_on_cpu(tgt_loc, src_loc)
+
+    def before_layer(self, layer_id: int):
+        self.offload_manager.before_layer(layer_id)
+
+    def prefill_before_layer(self, layer_id: int):
+        self.offload_manager.prefill_before_layer(layer_id)
+
+    def after_layer(self, layer_id: int):
+        self.offload_manager.after_layer(layer_id)
+
+    def enable_offloading(self):
+        self.offload_manager.initial_load()
+
+
 class MLATokenToKVPool(KVCache):
     def __init__(
         self,

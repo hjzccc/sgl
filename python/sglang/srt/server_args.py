@@ -610,6 +610,7 @@ class ServerArgs:
     num_continuous_decode_steps: int = 1
     delete_ckpt_after_loading: bool = False
     enable_memory_saver: bool = False
+    enable_kv_cache_offloading: bool = False
     enable_weights_cpu_backup: bool = False
     enable_draft_weights_cpu_backup: bool = False
     allow_auto_truncate: bool = False
@@ -4591,6 +4592,13 @@ class ServerArgs:
             "--enable-memory-saver",
             action="store_true",
             help="Allow saving memory using release_memory_occupation and resume_memory_occupation",
+        )
+        parser.add_argument(
+            "--enable-kv-cache-offloading",
+            action="store_true",
+            help="Offload full-attention KV cache to CPU during linear attention layers "
+            "(for hybrid attention models like Qwen3-Next). Uses double-buffered GPU "
+            "slots with async prefetch/offload to reduce GPU KV memory by ~83%%.",
         )
         parser.add_argument(
             "--enable-weights-cpu-backup",

@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     MLATokenToKVPoolFP4,
     NSATokenToKVPool,
+    OffloadingHybridLinearKVPool,
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool, SWATokenToKVPoolAllocator
@@ -574,25 +575,51 @@ class ModelRunnerKVCacheMixin:
                         "kv_lora_rank": self.model_config.kv_lora_rank,
                         "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
                     }
-                self.token_to_kv_pool = HybridLinearKVPool(
-                    page_size=self.page_size,
-                    size=self.max_total_num_tokens,
-                    dtype=self.kv_cache_dtype,
-                    head_num=self.model_config.get_num_kv_heads(
-                        get_attention_tp_size()
-                    ),
-                    head_dim=self.model_config.head_dim,
-                    # if draft worker, we only need 1 attention layer's kv pool
-                    full_attention_layer_ids=(
-                        [0] if self.is_draft_worker else config.full_attention_layer_ids
-                    ),
-                    enable_kvcache_transpose=False,
-                    device=self.device,
-                    mamba_pool=self.req_to_token_pool.mamba_pool,
-                    enable_memory_saver=self.server_args.enable_memory_saver,
-                    use_mla=self.use_mla_backend,
-                    **extra_args,
+                use_kv_offloading = (
+                    self.server_args.enable_kv_cache_offloading
+                    and not self.is_draft_worker
+                    and len(config.full_attention_layer_ids) > 2
                 )
+                if use_kv_offloading:
+                    self.token_to_kv_pool = OffloadingHybridLinearKVPool(
+                        page_size=self.page_size,
+                        size=self.max_total_num_tokens,
+                        dtype=self.kv_cache_dtype,
+                        head_num=self.model_config.get_num_kv_heads(
+                            get_attention_tp_size()
+                        ),
+                        head_dim=self.model_config.head_dim,
+                        full_attention_layer_ids=config.full_attention_layer_ids,
+                        num_total_layers=self.model_config.num_hidden_layers,
+                        enable_kvcache_transpose=False,
+                        device=self.device,
+                        mamba_pool=self.req_to_token_pool.mamba_pool,
+                        enable_memory_saver=self.server_args.enable_memory_saver,
+                        use_mla=self.use_mla_backend,
+                        **extra_args,
+                    )
+                else:
+                    self.token_to_kv_pool = HybridLinearKVPool(
+                        page_size=self.page_size,
+                        size=self.max_total_num_tokens,
+                        dtype=self.kv_cache_dtype,
+                        head_num=self.model_config.get_num_kv_heads(
+                            get_attention_tp_size()
+                        ),
+                        head_dim=self.model_config.head_dim,
+                        # if draft worker, we only need 1 attention layer's kv pool
+                        full_attention_layer_ids=(
+                            [0]
+                            if self.is_draft_worker
+                            else config.full_attention_layer_ids
+                        ),
+                        enable_kvcache_transpose=False,
+                        device=self.device,
+                        mamba_pool=self.req_to_token_pool.mamba_pool,
+                        enable_memory_saver=self.server_args.enable_memory_saver,
+                        use_mla=self.use_mla_backend,
+                        **extra_args,
+                    )
             else:
                 if is_float4_e2m1fn_x2(self.kv_cache_dtype):
                     self.token_to_kv_pool = MHATokenToKVPoolFP4(

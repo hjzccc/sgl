@@ -36,6 +36,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.cuda_graph_runner import get_is_capture_mode
+from sglang.srt.mem_cache.memory_pool import OffloadingHybridLinearKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -887,7 +888,28 @@ class Qwen3NextModel(nn.Module):
 
         residual = None
         aux_hidden_states = []
+
+        kv_pool = forward_batch.token_to_kv_pool
+        offloading_pool = (
+            kv_pool
+            if isinstance(kv_pool, OffloadingHybridLinearKVPool)
+            else None
+        )
+        is_decode = forward_batch.forward_mode.is_decode()
+        is_prefill = not is_decode
+
+        if offloading_pool is not None:
+            if is_decode and not offloading_pool.offload_manager._initialized:
+                offloading_pool.enable_offloading()
+            elif is_prefill and offloading_pool.offload_manager._initialized:
+                offloading_pool.offload_manager._initialized = False
+
         for i in range(len(self.layers)):
+            if offloading_pool is not None and is_decode:
+                offloading_pool.before_layer(i)
+            elif offloading_pool is not None and is_prefill:
+                offloading_pool.prefill_before_layer(i)
+
             layer = self.layers[i]
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 hidden_states, residual = layer(
@@ -902,6 +924,9 @@ class Qwen3NextModel(nn.Module):
                         else None
                     ),
                 )
+
+            if offloading_pool is not None and is_decode:
+                offloading_pool.after_layer(i)
 
         if not forward_batch.forward_mode.is_idle():
             if residual is None:
